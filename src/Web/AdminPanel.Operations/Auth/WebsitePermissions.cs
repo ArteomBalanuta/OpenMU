@@ -44,6 +44,12 @@ public static class WebsitePermissions
     public static string CashShopGrant => "website_cash_shop_grant";
 
     /// <summary>
+    /// Gets the function with which players change their own offline characters: add stat points, reset the stats,
+    /// clear the player kill status and move a stuck character to a safe zone.
+    /// </summary>
+    public static string CharacterServices => "website_character_services";
+
+    /// <summary>
     /// Gets all functions of the website API.
     /// </summary>
     public static IReadOnlyList<string> All { get; } =
@@ -57,5 +63,6 @@ public static class WebsitePermissions
         Login,
         ChangePassword,
         CashShopGrant,
+        CharacterServices,
     ];
 }

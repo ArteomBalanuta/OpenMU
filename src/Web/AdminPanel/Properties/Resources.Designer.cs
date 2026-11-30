@@ -8503,6 +8503,15 @@ namespace MUnique.OpenMU.Web.AdminPanel.Properties {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to Character services of players for their offline characters (add stats, reset stats, clear player kills, unstick).
+        /// </summary>
+        public static string WebsitePermissionCharacterServices {
+            get {
+                return ResourceManager.GetString("WebsitePermissionCharacterServices", resourceCulture);
+            }
+        }
+        
+        /// <summary>
         ///   Looks up a localized string similar to Change account passwords (requires the current password).
         /// </summary>
         public static string WebsitePermissionChangePassword {

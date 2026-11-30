@@ -15,7 +15,7 @@
                           src/Web/AdminPanel/Auth/ApiKeyGenerator.cs)
       KeyPrefix         = the first 12 characters of the key (ApiKeyGenerator.GetVisiblePrefix)
       Roles             = WebManager (AdminRoles.WebManager in src/Persistence/AdminAuth/AdminRoles.cs)
-      AllowedToolGroups = website_status,website_register,website_ranking,website_character,website_login,website_change_password
+      AllowedToolGroups = website_status,website_register,website_ranking,website_character,website_login,website_change_password,website_character_services
       IsDisabled        = false
       CreatedAt         = now (UTC), Id = a new uuid
 
@@ -71,7 +71,8 @@ $WebsiteFunctions = @(
     'website_ranking',
     'website_character',
     'website_login',
-    'website_change_password'
+    'website_change_password',
+    'website_character_services'
 )
 $AllowList = $WebsiteFunctions -join ','
 

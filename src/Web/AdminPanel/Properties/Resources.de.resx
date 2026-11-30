@@ -2707,6 +2707,9 @@
   <data name="WebsitePermissionCashShopGrant" xml:space="preserve">
     <value>Cash-Shop-Münzen gutschreiben</value>
   </data>
+  <data name="WebsitePermissionCharacterServices" xml:space="preserve">
+    <value>Charakterdienste der Spieler für ihre Offline-Charaktere (Statuspunkte verteilen, Werte zurücksetzen, PK löschen, Unstick)</value>
+  </data>
   <data name="SocketCountTable" xml:space="preserve">
     <value>Tabelle der Sockelanzahl</value>
   </data>
