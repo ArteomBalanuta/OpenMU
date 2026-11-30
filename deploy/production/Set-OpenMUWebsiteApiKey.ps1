@@ -27,6 +27,9 @@
 
     What it changes: inserts the webengine row, or updates the existing one in place when its hash,
     prefix, roles, allowlist or disabled flag differ. A row that already matches is left alone.
+    A webengine key that an administrator disabled in the admin panel is enabled again (printed as
+    a CHANGED line): disable or delete it there after this script if the website shall not work,
+    and don't run this script again until then.
     Before an update, the old row (without its hash) is written to
     <SecretsDir>\backups\Set-OpenMUWebsiteApiKey-<yyyyMMdd-HHmmss>\webengine-row.json.
 
@@ -184,19 +187,23 @@ function Invoke-Psql {
         '-f', '-'
     )
 
+    $previousPassword = [System.Environment]::GetEnvironmentVariable('PGPASSWORD', [System.EnvironmentVariableTarget]::Process)
     $env:PGPASSWORD = $Settings['DB_ADMIN_PW']
     try {
         $output = "SET log_statement = 'none';`n$Sql" | & $psql @arguments
         $exitCode = $LASTEXITCODE
     }
     finally {
-        Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+        # Removes the variable, or puts back a value the calling session had before.
+        [System.Environment]::SetEnvironmentVariable('PGPASSWORD', $previousPassword, [System.EnvironmentVariableTarget]::Process)
     }
 
     if ($exitCode -ne 0) {
         throw "psql exited with code $exitCode."
     }
 
+    # PowerShell unrolls the lines on return, so a one-line answer arrives as a plain string:
+    # every caller wraps the call in @().
     return @($output | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 }
 
@@ -241,9 +248,9 @@ SELECT (to_regclass('admin."ApiKey"') IS NOT NULL)
           AND column_name IN ('Id', 'Name', 'KeyHash', 'KeyPrefix', 'Roles', 'AllowedToolGroups', 'IsDisabled', 'CreatedAt')) = 8;
 "@
 
-    # Rows named webengine, whether each matches, and keys of other names with the same hash.
+    # Rows named webengine, whether each matches and is disabled, and keys of other names with the same hash.
     $stateQueryTemplate = @"
-SELECT 'row', "Id", ("KeyHash" = {0} AND "KeyPrefix" = {1} AND "Roles" = {2} AND "AllowedToolGroups" = {3} AND NOT "IsDisabled")
+SELECT 'row', "Id", ("KeyHash" = {0} AND "KeyPrefix" = {1} AND "Roles" = {2} AND "AllowedToolGroups" = {3}), "IsDisabled"
 FROM admin."ApiKey" WHERE "Name" = {4};
 SELECT 'conflict', count(*) FROM admin."ApiKey" WHERE "KeyHash" = {0} AND "Name" <> {4};
 "@
@@ -280,7 +287,7 @@ WHERE "Id" = '{5}';
         throw "psql was not found at '$psqlPath' (PG_BIN)."
     }
 
-    $schema = Invoke-Psql -Settings $settings -Sql $schemaQuery
+    $schema = @(Invoke-Psql -Settings $settings -Sql $schemaQuery)
     if ($schema.Count -ne 1 -or $schema[0] -ne 't') {
         throw "The table admin.""ApiKey"" with the expected columns doesn't exist in the database $DatabaseName. Start OpenMU once, so it creates its schema, and run this script again."
     }
@@ -288,9 +295,23 @@ WHERE "Id" = '{5}';
     Write-Output "OK: the table admin.""ApiKey"" exists"
 
     $values = @($hashLiteral, $prefixLiteral, $rolesLiteral, $allowListLiteral, $nameLiteral, '')
-    $state = Invoke-Psql -Settings $settings -Sql ($stateQueryTemplate -f $values)
-    $rows = @($state | Where-Object { $_.StartsWith('row|') } | ForEach-Object { , ($_.Split('|')) })
-    $conflicts = @($state | Where-Object { $_.StartsWith('conflict|') } | ForEach-Object { [int] $_.Split('|')[1] })
+    $state = @(Invoke-Psql -Settings $settings -Sql ($stateQueryTemplate -f $values))
+    # A list, because @() would flatten a single row into its fields.
+    $rows = New-Object 'System.Collections.Generic.List[string[]]'
+    $conflicts = New-Object 'System.Collections.Generic.List[int]'
+    foreach ($line in $state) {
+        $fields = $line.Split('|')
+        if ($fields[0] -eq 'row') {
+            $rows.Add($fields)
+        }
+        elseif ($fields[0] -eq 'conflict' -and $fields.Count -eq 2 -and $fields[1] -match '^[0-9]+$') {
+            $conflicts.Add([int] $fields[1])
+        }
+        else {
+            throw 'Unexpected answer of the database to the key query.'
+        }
+    }
+
     if ($conflicts.Count -ne 1) {
         throw 'Unexpected answer of the database to the key query.'
     }
@@ -314,13 +335,19 @@ WHERE "Id" = '{5}';
         throw 'Unexpected answer of the database to the key query.'
     }
 
-    if ($rows[0][2] -eq 't') {
+    if ($rows[0].Count -ne 4 -or $rows[0][2] -notin @('t', 'f') -or $rows[0][3] -notin @('t', 'f')) {
+        throw 'Unexpected answer of the database to the key query.'
+    }
+
+    $keyMatches = $rows[0][2] -eq 't'
+    $disabled = $rows[0][3] -eq 't'
+    if ($keyMatches -and -not $disabled) {
         Write-Output "OK: the API key '$KeyName' is up to date (role $KeyRoles, functions $AllowList)"
         exit 0
     }
 
     $values[5] = $id
-    $backupRow = Invoke-Psql -Settings $settings -Sql ($backupQueryTemplate -f $values)
+    $backupRow = @(Invoke-Psql -Settings $settings -Sql ($backupQueryTemplate -f $values))
     if ($backupRow.Count -ne 1) {
         throw "The API key '$KeyName' could not be read for the backup."
     }
@@ -340,7 +367,12 @@ WHERE "Id" = '{5}';
     Write-Output "OK: backed up the old API key '$KeyName' (without its hash) to $backupDir"
 
     [void] (Invoke-Psql -Settings $settings -Sql ($updateTemplate -f $values))
-    Write-Output "CHANGED: updated the API key '$KeyName' (role $KeyRoles, functions $AllowList)"
+    if ($keyMatches) {
+        Write-Output "CHANGED: re-enabled the API key '$KeyName', which was disabled (role $KeyRoles, functions $AllowList)"
+    }
+    else {
+        Write-Output "CHANGED: updated the API key '$KeyName' (role $KeyRoles, functions $AllowList)"
+    }
     exit 0
 }
 catch {

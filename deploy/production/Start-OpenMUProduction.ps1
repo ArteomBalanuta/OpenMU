@@ -126,16 +126,21 @@ function Read-EnvFile {
 }
 
 # Checks every address of an ASPNETCORE_URLS value; only loopback hosts count as local.
+# The raw text is checked, not System.Uri: Kestrel parses the addresses with its own
+# BindingAddress parser, which knows no user info and binds every host that is neither
+# 'localhost' nor an IP address to all interfaces (e.g. 'http://x@127.0.0.1:8080'). So the host
+# between '://' and the port has to be literally localhost, 127.0.0.1 or [::1], and nothing else
+# than an optional port and a trailing '/' may follow.
 function Test-LoopbackUrls {
     param([Parameter(Mandatory)] [string] $Urls)
 
-    foreach ($url in $Urls.Split(';', [System.StringSplitOptions]::RemoveEmptyEntries)) {
-        $uri = $null
-        if (-not [System.Uri]::TryCreate($url.Trim(), [System.UriKind]::Absolute, [ref] $uri)) {
-            return $false
-        }
+    $addresses = @($Urls.Split(';') | ForEach-Object { $_.Trim() } | Where-Object { $_.Length -gt 0 })
+    if ($addresses.Count -eq 0) {
+        return $false
+    }
 
-        if ($uri.Scheme -notin @('http', 'https') -or $uri.Host -notin @('127.0.0.1', 'localhost', '[::1]')) {
+    foreach ($address in $addresses) {
+        if ($address -notmatch '^(?i:https?)://(?:(?i:localhost)|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?/?\z') {
             return $false
         }
     }
