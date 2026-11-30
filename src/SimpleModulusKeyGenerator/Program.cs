@@ -12,13 +12,35 @@ using MUnique.OpenMU.Network.SimpleModulus;
 /// </summary>
 public static class Program
 {
+    private const string WriteKeySetOption = "--write-key-set";
+    private const string ClientVersionOption = "--client-version";
+    private const string ForceOption = "--force";
+    private const string DefaultClientVersion = "106.3";
+
+    private const int ExitCodeSuccess = 0;
+    private const int ExitCodeError = 1;
+    private const int ExitCodeFileExists = 2;
+
     /// <summary>
     /// Main entry point of the program.
     /// </summary>
     /// <param name="args">The arguments.</param>
-    /// <returns>The async task.</returns>
-    public static async Task Main(string[] args)
+    /// <returns>The exit code.</returns>
+    /// <remarks>
+    /// <c>--write-key-set &lt;path&gt; [--client-version &lt;text&gt;] [--force]</c> writes a new network key set file
+    /// without any console interaction and without printing key values. Exit codes:
+    /// 0 when the file was written, 2 when the file exists and <c>--force</c> is missing (nothing is written),
+    /// 1 on any other error.
+    /// Otherwise, a single argument is the path of a key file whose other key is calculated,
+    /// and no argument generates a new key pair interactively.
+    /// </remarks>
+    public static async Task<int> Main(string[] args)
     {
+        if (args.Contains(WriteKeySetOption))
+        {
+            return await WriteKeySetAsync(args).ConfigureAwait(false);
+        }
+
         if (args.Length == 1)
         {
             FindOtherKey(args[0]);
@@ -27,6 +49,62 @@ public static class Program
         {
             await GenerateNewKeyPairAsync().ConfigureAwait(false);
         }
+
+        return ExitCodeSuccess;
+    }
+
+    private static async Task<int> WriteKeySetAsync(string[] args)
+    {
+        string? path = null;
+        var clientVersion = DefaultClientVersion;
+        var force = false;
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case WriteKeySetOption when i + 1 < args.Length && path is null:
+                    path = args[++i];
+                    break;
+                case ClientVersionOption when i + 1 < args.Length:
+                    clientVersion = args[++i];
+                    break;
+                case ForceOption:
+                    force = true;
+                    break;
+                default:
+                    return PrintUsageError($"Unexpected or incomplete argument '{args[i]}'.");
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return PrintUsageError("The path of the key set file is missing.");
+        }
+
+        try
+        {
+            if (!await NetworkKeySetGenerator.TryWriteNewKeySetFileAsync(path, clientVersion, force).ConfigureAwait(false))
+            {
+                await Console.Error.WriteLineAsync($"The file '{path}' already exists. Use {ForceOption} to overwrite it.").ConfigureAwait(false);
+                return ExitCodeFileExists;
+            }
+        }
+        catch (Exception ex)
+        {
+            // Any failure is reported by the exit code; the message never contains key values.
+            await Console.Error.WriteLineAsync($"The key set file '{path}' could not be written: {ex.Message}").ConfigureAwait(false);
+            return ExitCodeError;
+        }
+
+        await Console.Out.WriteLineAsync($"A new network key set for client version '{clientVersion}' was written to '{path}'.").ConfigureAwait(false);
+        return ExitCodeSuccess;
+    }
+
+    private static int PrintUsageError(string message)
+    {
+        Console.Error.WriteLine(message);
+        Console.Error.WriteLine($"Usage: {WriteKeySetOption} <path> [{ClientVersionOption} <text>] [{ForceOption}]");
+        return ExitCodeError;
     }
 
     private static void FindOtherKey(string keyFilePath)
