@@ -20,6 +20,10 @@
       ASPNETCORE_URLS (= OPENMU_ADMIN_URL), ASPNETCORE_ENVIRONMENT (= -Environment).
     It removes OPENMU_MCP_ENABLED and OPENMU_ACTOR_PORT, so neither the MCP endpoint nor the test
     actor control endpoint is enabled by a leftover variable.
+    It also removes every inherited variable that could add or change a Kestrel binding, so that only
+    ASPNETCORE_URLS decides where the server listens: Kestrel__* (also with the prefix ASPNETCORE_ or
+    DOTNET_), ASPNETCORE_HTTP_PORTS, ASPNETCORE_HTTPS_PORTS, DOTNET_HTTP_PORTS, DOTNET_HTTPS_PORTS and
+    DOTNET_URLS.
 
     The admin panel and the website API listen only on OPENMU_ADMIN_URL. A host other than
     127.0.0.1, localhost or [::1] is refused unless -AllowRemoteAdmin is given.
@@ -159,6 +163,20 @@ $credentialKeys = @(
     'OPENMU_ADMIN_PASSWORD'
 )
 $removedVariables = @('OPENMU_MCP_ENABLED', 'OPENMU_ACTOR_PORT')
+# Variables that bind Kestrel next to ASPNETCORE_URLS; removed from the child environment.
+$bindingVariables = @('ASPNETCORE_HTTP_PORTS', 'ASPNETCORE_HTTPS_PORTS', 'DOTNET_HTTP_PORTS', 'DOTNET_HTTPS_PORTS', 'DOTNET_URLS')
+$bindingVariablePatterns = @('Kestrel__*', 'ASPNETCORE_Kestrel__*', 'DOTNET_Kestrel__*')
+
+# Returns the names of the inherited variables of the process environment that bind Kestrel apart from
+# ASPNETCORE_URLS (names compare case-insensitively, as on Windows and in the configuration binder).
+function Get-InheritedBindingVariables {
+    $names = @([System.Environment]::GetEnvironmentVariables([System.EnvironmentVariableTarget]::Process).Keys | ForEach-Object { [string] $_ })
+    $found = @($names | Where-Object {
+            $name = $_
+            ($bindingVariables -contains $name) -or @($bindingVariablePatterns | Where-Object { $name -like $_ }).Count -gt 0
+        })
+    return $found | Sort-Object -Unique
+}
 
 try {
     if ([string]::IsNullOrWhiteSpace($SecretsDir)) {
@@ -225,14 +243,18 @@ try {
     $dotnetArguments = @('run', '--no-build', '--no-launch-profile', '--project', $project, '--') + $openMUArgumentList.ToArray()
     $commandLine = 'dotnet ' + (($dotnetArguments | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }) -join ' ')
 
+    $removedNames = @($removedVariables) + @(Get-InheritedBindingVariables | Where-Object { $removedVariables -notcontains $_ })
+
     if ($DryRun) {
         foreach ($name in $variables.Keys) {
             Write-Output "WOULD: set the environment variable $name"
         }
 
-        foreach ($name in $removedVariables) {
+        foreach ($name in $removedNames) {
             Write-Output "WOULD: remove the environment variable $name"
         }
+
+        Write-Output "WOULD: remove every inherited variable named $(($bindingVariablePatterns + $bindingVariables) -join ', ') (found: $(@($removedNames | Where-Object { $removedVariables -notcontains $_ }).Count))"
 
         Write-Output "WOULD: run in $resolvedRepoRoot`: $commandLine"
         exit 0
@@ -243,7 +265,7 @@ try {
     }
 
     $previous = @{}
-    foreach ($name in @($variables.Keys) + $removedVariables) {
+    foreach ($name in @($variables.Keys) + $removedNames) {
         $previous[$name] = [System.Environment]::GetEnvironmentVariable($name, [System.EnvironmentVariableTarget]::Process)
     }
 
@@ -253,7 +275,7 @@ try {
             [System.Environment]::SetEnvironmentVariable($name, $variables[$name], [System.EnvironmentVariableTarget]::Process)
         }
 
-        foreach ($name in $removedVariables) {
+        foreach ($name in $removedNames) {
             [System.Environment]::SetEnvironmentVariable($name, $null, [System.EnvironmentVariableTarget]::Process)
         }
 

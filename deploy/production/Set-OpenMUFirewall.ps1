@@ -5,8 +5,8 @@
 
 .DESCRIPTION
     Changes inbound rules of the Windows firewall (run elevated):
-      - Removes the inbound rules with the display name MUnique.OpenMU.Startup (the program rules Windows created at the
-        first start of the server).
+      - Removes the inbound rules with the name or display name MUnique.OpenMU.Startup (the program rules Windows created
+        at the first start of the server).
       - Keeps exactly these rules in the rule group 'OpenMU Production', all TCP, all profiles, display name
         'OpenMU Production TCP <port> <Allow|Block>':
           Allow: the connect port (-ConnectPort, default 44406), the game ports (-GamePorts) and, unless -NoChat, the
@@ -19,7 +19,10 @@
 
     Before a change it writes to <SecretsDir>\backups\Set-OpenMUFirewall-<yyyyMMdd-HHmmss>\ and prints that folder:
       - removed-rules.json: every rule it removes or replaces, with its properties and filters.
-      - undo.ps1: removes the rules this run creates and re-creates the removed rules.
+      - created-rules.json: the name and display name of every rule it creates.
+      - undo.ps1: a fixed script without rule values. At run time it reads created-rules.json and removed-rules.json
+        next to it with ConvertFrom-Json, removes every existing rule whose Name or DisplayName is that of a created
+        rule, and re-creates every removed rule unless a rule with its Name exists.
     Undo: run undo.ps1 of the backup folder in an elevated PowerShell.
 
     A second run changes nothing and prints OK: lines. -DryRun connects to nothing, reads no firewall rule and writes
@@ -324,36 +327,127 @@ function Test-RuleMatches($Details, $Desired) {
         ($Details.RemoteAddress -join ',') -eq 'Any'
 }
 
-function ConvertTo-PsLiteral([string] $Text) {
-    return "'" + $Text.Replace("'", "''") + "'"
-}
+# The undo script of a backup folder. It holds no rule values: it reads them at run time from the JSON files next to it,
+# so no property of a rule (a description, a program path) is ever parsed as PowerShell code.
+$UndoScript = @'
+#Requires -RunAsAdministrator
+# Undo of a Set-OpenMUFirewall.ps1 run: removes the rules it created and re-creates the rules it removed.
+# The rules are read from created-rules.json and removed-rules.json in the folder of this script.
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
 
-function ConvertTo-PsArray([string[]] $Values) {
-    return '@(' + (($Values | ForEach-Object { ConvertTo-PsLiteral $_ }) -join ', ') + ')'
-}
-
-function Get-RecreateCommand($Details) {
-    # One New-NetFirewallRule call that re-creates a removed rule with its properties.
-    $parts = @('New-NetFirewallRule',
-        '-Name', (ConvertTo-PsLiteral $Details.Name),
-        '-DisplayName', (ConvertTo-PsLiteral $Details.DisplayName),
-        '-Enabled', (ConvertTo-PsLiteral $Details.Enabled),
-        '-Direction', (ConvertTo-PsLiteral $Details.Direction),
-        '-Action', (ConvertTo-PsLiteral $Details.Action),
-        '-Profile', (ConvertTo-PsLiteral $Details.Profile))
-    if ($Details.Description) { $parts += @('-Description', (ConvertTo-PsLiteral $Details.Description)) }
-    if ($Details.Group) { $parts += @('-Group', (ConvertTo-PsLiteral $Details.Group)) }
-    if ($Details.Program -and $Details.Program -ne 'Any') { $parts += @('-Program', (ConvertTo-PsLiteral $Details.Program)) }
-    if ($Details.Protocol -and $Details.Protocol -ne 'Any') {
-        $parts += @('-Protocol', (ConvertTo-PsLiteral $Details.Protocol))
-        if (($Details.LocalPort -join ',') -ne 'Any') { $parts += @('-LocalPort', (ConvertTo-PsArray $Details.LocalPort)) }
-        if (($Details.RemotePort -join ',') -ne 'Any') { $parts += @('-RemotePort', (ConvertTo-PsArray $Details.RemotePort)) }
+function Read-RuleFile([string] $FileName) {
+    $path = Join-Path $PSScriptRoot $FileName
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        return @()
     }
 
-    if (($Details.LocalAddress -join ',') -ne 'Any') { $parts += @('-LocalAddress', (ConvertTo-PsArray $Details.LocalAddress)) }
-    if (($Details.RemoteAddress -join ',') -ne 'Any') { $parts += @('-RemoteAddress', (ConvertTo-PsArray $Details.RemoteAddress)) }
-    return ($parts -join ' ') + ' | Out-Null'
+    $text = [System.IO.File]::ReadAllText($path, [System.Text.UTF8Encoding]::new($false))
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        return @()
+    }
+
+    return @(ConvertFrom-Json -InputObject $text | ForEach-Object { $_ })
 }
+
+function Get-ExistingRule([string] $Name, [string] $DisplayName) {
+    # An existing rule matches by its Name or by its DisplayName; a rule found both ways is returned once.
+    $found = @()
+    if ($Name) {
+        $found += @(Get-NetFirewallRule -Name $Name -ErrorAction SilentlyContinue)
+    }
+
+    if ($DisplayName) {
+        $found += @(Get-NetFirewallRule -DisplayName $DisplayName -ErrorAction SilentlyContinue)
+    }
+
+    $seen = @{}
+    foreach ($rule in $found) {
+        if ($null -ne $rule -and -not $seen.ContainsKey("$($rule.Name)")) {
+            $seen["$($rule.Name)"] = $true
+            $rule
+        }
+    }
+}
+
+function Get-Values($Value) {
+    return , @(@($Value) | Where-Object { $null -ne $_ } | ForEach-Object { "$_" })
+}
+
+function Test-Any([string[]] $Values) {
+    return $Values.Count -eq 0 -or ($Values -join ',') -eq 'Any'
+}
+
+function Test-IsRestoredRule($Rule, $Removed) {
+    # True when an existing rule is a removed rule that an earlier run of this undo already re-created: same name,
+    # properties, port and program. Such a rule is kept, so that a second run of the undo changes nothing.
+    if ($null -eq $Removed) {
+        return $false
+    }
+
+    foreach ($property in 'DisplayName', 'Description', 'Group', 'Enabled', 'Direction', 'Action', 'Profile') {
+        if ("$($Rule.$property)" -ne "$($Removed.$property)") {
+            return $false
+        }
+    }
+
+    $port = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $Rule
+    $application = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $Rule
+    return "$($port.Protocol)" -eq "$($Removed.Protocol)" -and
+        ((Get-Values $port.LocalPort) -join ',') -eq ((Get-Values $Removed.LocalPort) -join ',') -and
+        "$($application.Program)" -eq "$($Removed.Program)"
+}
+
+$removedRules = @(Read-RuleFile 'removed-rules.json')
+$removedByName = @{}
+foreach ($removed in $removedRules) {
+    $removedByName["$($removed.Name)"] = $removed
+}
+
+foreach ($created in (Read-RuleFile 'created-rules.json')) {
+    foreach ($rule in @(Get-ExistingRule -Name "$($created.Name)" -DisplayName "$($created.DisplayName)")) {
+        if (Test-IsRestoredRule $rule $removedByName["$($rule.Name)"]) {
+            continue
+        }
+
+        Remove-NetFirewallRule -Name "$($rule.Name)"
+        Write-Host "CHANGED: removed rule '$($rule.DisplayName)'"
+    }
+}
+
+foreach ($removed in $removedRules) {
+    if (@(Get-NetFirewallRule -Name "$($removed.Name)" -ErrorAction SilentlyContinue).Count -gt 0) {
+        Write-Host "OK: rule '$($removed.DisplayName)' exists"
+        continue
+    }
+
+    $parameters = @{
+        Name        = "$($removed.Name)"
+        DisplayName = "$($removed.DisplayName)"
+        Enabled     = "$($removed.Enabled)"
+        Direction   = "$($removed.Direction)"
+        Action      = "$($removed.Action)"
+        Profile     = "$($removed.Profile)"
+    }
+    if ("$($removed.Description)") { $parameters['Description'] = "$($removed.Description)" }
+    if ("$($removed.Group)") { $parameters['Group'] = "$($removed.Group)" }
+    if ("$($removed.Program)" -and "$($removed.Program)" -ne 'Any') { $parameters['Program'] = "$($removed.Program)" }
+    if ("$($removed.Protocol)" -and "$($removed.Protocol)" -ne 'Any') {
+        $parameters['Protocol'] = "$($removed.Protocol)"
+        $localPort = Get-Values $removed.LocalPort
+        $remotePort = Get-Values $removed.RemotePort
+        if (-not (Test-Any $localPort)) { $parameters['LocalPort'] = $localPort }
+        if (-not (Test-Any $remotePort)) { $parameters['RemotePort'] = $remotePort }
+    }
+
+    $localAddress = Get-Values $removed.LocalAddress
+    $remoteAddress = Get-Values $removed.RemoteAddress
+    if (-not (Test-Any $localAddress)) { $parameters['LocalAddress'] = $localAddress }
+    if (-not (Test-Any $remoteAddress)) { $parameters['RemoteAddress'] = $remoteAddress }
+    [void](New-NetFirewallRule @parameters)
+    Write-Host "CHANGED: re-created rule '$($removed.DisplayName)'"
+}
+'@
 
 function Get-AllowPorts {
     $ports = @()
@@ -378,14 +472,14 @@ function Invoke-DryRun {
 
     $desired = Get-DesiredRules (Get-AllowPorts)
     Write-Line 'WOULD' "check that the script runs elevated"
-    Write-Line 'WOULD' "read the rules with: Get-NetFirewallRule -DisplayName '$StartupRuleName' (inbound only) and Get-NetFirewallRule -Group '$RuleGroup', with their port, application and address filters"
+    Write-Line 'WOULD' "read the rules with: Get-NetFirewallRule -Name '$StartupRuleName', Get-NetFirewallRule -DisplayName '$StartupRuleName' (inbound only) and Get-NetFirewallRule -Group '$RuleGroup', with their port, application and address filters"
     foreach ($rule in $desired) {
         Write-Line 'WOULD' "ensure inbound rule '$($rule.DisplayName)' (name $($rule.Id), $($rule.Action), TCP $($rule.Port), all profiles, group '$RuleGroup'); replace it when its properties differ"
     }
 
     Write-Line 'WOULD' "remove every other rule of group '$RuleGroup'"
-    Write-Line 'WOULD' "remove every inbound rule named '$StartupRuleName'"
-    Write-Line 'WOULD' "before any change: write the removed rules to <SecretsDir>\backups\$ScriptName-<yyyyMMdd-HHmmss>\removed-rules.json and an undo.ps1 next to it"
+    Write-Line 'WOULD' "remove every inbound rule whose name or display name is '$StartupRuleName'"
+    Write-Line 'WOULD' "before any change: write the removed rules to <SecretsDir>\backups\$ScriptName-<yyyyMMdd-HHmmss>\removed-rules.json, the created rules to created-rules.json and an undo.ps1 that reads both with ConvertFrom-Json"
 }
 
 function Invoke-Main {
@@ -446,8 +540,11 @@ function Invoke-Main {
     $desired = Get-DesiredRules (Get-AllowPorts)
 
     # Current state
-    $startupRules = @(Get-NetFirewallRule -DisplayName $StartupRuleName -ErrorAction SilentlyContinue |
-            Where-Object { "$($_.Direction)" -eq 'Inbound' })
+    # The program rules match by Name or DisplayName; a rule found both ways counts once.
+    $startupRules = @(@(Get-NetFirewallRule -Name $StartupRuleName -ErrorAction SilentlyContinue) +
+        @(Get-NetFirewallRule -DisplayName $StartupRuleName -ErrorAction SilentlyContinue) |
+            Where-Object { $null -ne $_ -and "$($_.Direction)" -eq 'Inbound' } |
+            Group-Object -Property { "$($_.Name)" } | ForEach-Object { $_.Group[0] })
     $groupRules = @(Get-NetFirewallRule -Group $RuleGroup -ErrorAction SilentlyContinue)
     $groupDetails = @($groupRules | ForEach-Object { Get-RuleDetails $_ })
     $groupNames = @($groupDetails | ForEach-Object { $_.Name })
@@ -502,19 +599,9 @@ function Invoke-Main {
     $backupDir = Get-BackupDir
     $removedJson = ConvertTo-Json -InputObject @($toRemove | ForEach-Object { $_.Details }) -Depth 5
     New-OwnerOnlyFile -Path (Join-Path $backupDir 'removed-rules.json') -Content $removedJson
-    $undo = [System.Collections.Generic.List[string]]::new()
-    $undo.Add('#Requires -RunAsAdministrator')
-    $undo.Add("# Undo of $ScriptName run $(Split-Path -Leaf $backupDir): removes the rules it created and re-creates the rules it removed.")
-    $undo.Add("`$ErrorActionPreference = 'Stop'")
-    foreach ($rule in $toCreate) {
-        $undo.Add("Remove-NetFirewallRule -Name $(ConvertTo-PsLiteral $rule.Id) -ErrorAction SilentlyContinue")
-    }
-
-    foreach ($entry in $toRemove) {
-        $undo.Add((Get-RecreateCommand $entry.Details))
-    }
-
-    New-OwnerOnlyFile -Path (Join-Path $backupDir 'undo.ps1') -Content (($undo -join "`r`n") + "`r`n")
+    $createdJson = ConvertTo-Json -InputObject @($toCreate | ForEach-Object { [pscustomobject][ordered]@{ Name = $_.Id; DisplayName = $_.DisplayName } }) -Depth 3
+    New-OwnerOnlyFile -Path (Join-Path $backupDir 'created-rules.json') -Content $createdJson
+    New-OwnerOnlyFile -Path (Join-Path $backupDir 'undo.ps1') -Content (($UndoScript -replace "`r?`n", "`r`n") + "`r`n")
 
     # Remove replaced rules first (they hold the display name), then create, then remove the program rules last,
     # so the open-source client ports stay reachable throughout.
