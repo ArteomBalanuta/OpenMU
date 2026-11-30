@@ -8,13 +8,18 @@
     PG_HOST:PG_PORT:
       - The password of the roles account, config, friend, guild and DB_ADMIN_USER (the superuser, changed last), each
         only when a login with the password of openmu.env fails. The SQL is sent on psql's standard input in a session
-        that first runs SET log_statement = 'none'. Rows of the openmu database and other roles are not touched.
+        that first runs, each as its own statement, SET log_statement = 'none', SET log_min_duration_statement = -1,
+        SET log_min_error_statement = panic, SET log_transaction_sample_rate = 0 and SET log_min_duration_sample = -1,
+        so that no server log line carries the statement. Rows of the openmu database and other roles are not touched.
       - password_encryption = 'scram-sha-256' and listen_addresses = 'localhost' through ALTER SYSTEM (written to
         postgresql.auto.conf; postgresql.conf is not edited), followed by pg_reload_conf().
       - With -RestartService: restarts PG_SERVICE so that listen_addresses takes effect, then checks it.
     It reads pg_hba.conf (folder PG_DATA) and warns about every rule whose address is not local, 127.0.0.1/32 or ::1/128;
     it does not edit that file. Stop the OpenMU server before running this script: a role password change breaks its
-    open connections and its connection settings must be updated to the new passwords.
+    open connections and its connection settings must be updated to the new passwords. Before a role password changes
+    it checks the processes (Win32_Process) for MUnique.OpenMU.Startup.exe and for a dotnet process with
+    MUnique.OpenMU.Startup on its command line; it stops when one runs, when the query fails or when the command line of
+    a dotnet process is not readable (run elevated then).
 
     Before a change it writes the undo data to <SecretsDir>\backups\Set-PostgresSecurity-<yyyyMMdd-HHmmss>\ and prints
     that folder:
@@ -53,6 +58,14 @@ $ScriptName = 'Set-PostgresSecurity'
 $DefaultAdminPassword = 'admin'
 $AppDatabase = 'openmu'
 $StartupProcessName = 'MUnique.OpenMU.Startup'
+# Sent first, each as its own statement, in every session whose SQL carries a password or a password hash, so that
+# neither statement logging nor error, duration or sample logging writes the statement to the server log.
+$NoLogStatements = @(
+    "SET log_statement = 'none';",
+    'SET log_min_duration_statement = -1;',
+    'SET log_min_error_statement = panic;',
+    'SET log_transaction_sample_rate = 0;',
+    'SET log_min_duration_sample = -1;')
 $RequiredKeys = @('PG_HOST', 'PG_PORT', 'PG_BIN', 'PG_DATA', 'PG_SERVICE', 'DB_ADMIN_USER', 'DB_ADMIN_PW',
     'DB_ACCOUNT_PW', 'DB_CONFIG_PW', 'DB_FRIEND_PW', 'DB_GUILD_PW')
 # Roles in the order they are changed; the superuser (DB_ADMIN_USER) is appended last.
@@ -254,6 +267,40 @@ function Test-RoleLogin([string] $Role, [string] $Password) {
     throw "The login test of role $Role failed for a reason other than authentication: $($result.Text)"
 }
 
+function Get-NoLogPrefix([string] $LineEnd) {
+    return ($NoLogStatements | ForEach-Object { "$_$LineEnd" }) -join ''
+}
+
+function Get-OpenMUServerProcessIds {
+    # Returns the ids of running OpenMU server processes: MUnique.OpenMU.Startup.exe, or dotnet with
+    # MUnique.OpenMU.Startup(.dll) on its command line. Fails closed: when the process query fails or the command line
+    # of a dotnet process cannot be read, it throws instead of reporting that no server runs.
+    try {
+        $processes = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = '$StartupProcessName.exe' OR Name = 'dotnet.exe'" -ErrorAction Stop)
+    }
+    catch {
+        throw "The process query (Win32_Process) failed, so it is unknown whether the OpenMU server runs: $($_.Exception.Message)"
+    }
+
+    $ids = @()
+    foreach ($process in $processes) {
+        if ("$($process.Name)" -ieq "$StartupProcessName.exe") {
+            $ids += $process.ProcessId
+            continue
+        }
+
+        if ([string]::IsNullOrEmpty("$($process.CommandLine)")) {
+            throw "The command line of dotnet process $($process.ProcessId) is not readable, so it is unknown whether it is the OpenMU server; run elevated."
+        }
+
+        if ("$($process.CommandLine)" -match [regex]::Escape($StartupProcessName)) {
+            $ids += $process.ProcessId
+        }
+    }
+
+    return , $ids
+}
+
 function Get-SettingsQuery {
     $names = ($DesiredSettings.Keys | ForEach-Object { "'$_'" }) -join ', '
     return @"
@@ -322,7 +369,7 @@ function Get-HbaWarnings {
 
 function Invoke-DryRun {
     $query = (Get-SettingsQuery) -replace '\s+', ' '
-    Write-Line 'WOULD' "check that no $StartupProcessName process runs before a role password changes"
+    Write-Line 'WOULD' "before a role password changes: check that no OpenMU server runs, with the query Get-CimInstance Win32_Process -Filter ""Name = '$StartupProcessName.exe' OR Name = 'dotnet.exe'"" (a dotnet process counts when its command line holds $StartupProcessName); stop when the query fails"
     Write-Line 'WOULD' "connect with psql ($script:Psql) as $script:AdminUser to database postgres at ${script:PgHost}:${script:PgPort} with DB_ADMIN_PW; after an authentication failure retry once with the public default password"
     Write-Line 'WOULD' "run query: $($query.Trim())"
     foreach ($name in $DesiredSettings.Keys) {
@@ -334,7 +381,7 @@ function Invoke-DryRun {
     $roles = @($AppRoles.Keys) + $script:AdminUser
     foreach ($role in $roles) {
         $key = if ($role -eq $script:AdminUser) { 'DB_ADMIN_PW' } else { $AppRoles[$role] }
-        Write-Line 'WOULD' "test a login as $role to database $AppDatabase with $key; when it fails with an authentication error: write the current hash to undo-roles.sql (query: SELECT rolpassword FROM pg_authid WHERE rolname = '$role';), send on psql standard input: SET log_statement = 'none'; SET password_encryption = 'scram-sha-256'; ALTER ROLE $role WITH PASSWORD '<$key>'; then test the login again"
+        Write-Line 'WOULD' "test a login as $role to database $AppDatabase with $key; when it fails with an authentication error: write the current hash to undo-roles.sql (query: SELECT rolpassword FROM pg_authid WHERE rolname = '$role';), send on psql standard input: $(Get-NoLogPrefix ' ')SET password_encryption = 'scram-sha-256'; ALTER ROLE $role WITH PASSWORD '<$key>'; then test the login again"
     }
 
     if ($RestartService) {
@@ -496,8 +543,9 @@ function Invoke-Main {
             continue
         }
 
-        if (Get-Process -Name $StartupProcessName -ErrorAction SilentlyContinue) {
-            throw "Stop the OpenMU server ($StartupProcessName) before the password of role $role is changed."
+        $serverIds = Get-OpenMUServerProcessIds
+        if (@($serverIds).Count -gt 0) {
+            throw "Stop the OpenMU server ($StartupProcessName, process id $(@($serverIds) -join ', ')) before the password of role $role is changed."
         }
 
         $hashRows = @(Invoke-AdminSql "SELECT coalesce(rolpassword, '') FROM pg_authid WHERE rolname = '$role';" "The password hash query of role $role")
@@ -506,13 +554,13 @@ function Invoke-Main {
         }
 
         $oldHash = $hashRows[0]
-        $undoRole = if ($oldHash) { "ALTER ROLE $role WITH PASSWORD '$oldHash';" } else { "ALTER ROLE $role WITH PASSWORD NULL;" }
-        $prefix = "SET log_statement = 'none';`r`n"
+        $undoRole = if ($oldHash) { "ALTER ROLE $role WITH PASSWORD '$($oldHash.Replace("'", "''"))';" } else { "ALTER ROLE $role WITH PASSWORD NULL;" }
+        $prefix = Get-NoLogPrefix "`r`n"
         $backupPath = Join-Path (Get-BackupDir) 'undo-roles.sql'
         $content = if (Test-Path -LiteralPath $backupPath -PathType Leaf) { "$undoRole`r`n" } else { "$prefix$undoRole`r`n" }
         Add-BackupContent -FileName 'undo-roles.sql' -Content $content
 
-        $sql = "SET log_statement = 'none';`nSET password_encryption = 'scram-sha-256';`nALTER ROLE $role WITH PASSWORD '$password';`n"
+        $sql = "$(Get-NoLogPrefix "`n")SET password_encryption = 'scram-sha-256';`nALTER ROLE $role WITH PASSWORD '$($password.Replace("'", "''"))';`n"
         [void](Invoke-AdminSql $sql "ALTER ROLE $role")
         if ($role -eq $script:AdminUser) {
             $script:AdminPassword = $password

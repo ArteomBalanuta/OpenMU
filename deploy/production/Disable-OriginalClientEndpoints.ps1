@@ -19,10 +19,13 @@
 
     OpenMU loads this configuration at start: stop the server first. The script refuses to run while a process named
     MUnique.OpenMU.Startup, or a dotnet process with MUnique.OpenMU.Startup on its command line, is running, unless
-    -Force is given. Restart the server afterwards.
+    -Force is given. It also refuses (fails closed) when the process query fails or the command line of a dotnet process
+    is not readable (run elevated then). Restart the server afterwards.
 
     Undo: Disable-OriginalClientEndpoints.ps1 -Restore <backup folder> re-inserts the backed-up rows in one transaction
-    and skips rows whose Id exists.
+    and skips rows whose Id exists. -Restore accepts only a folder under <SecretsDir>\backups\ whose ACL, and the ACL of
+    its row files, grants access to no one but the current user, Administrators and SYSTEM, and whose owner is the
+    current user or Administrators.
 
     -DryRun connects to nothing and writes nothing; it prints the planned actions and queries as WOULD: lines.
 
@@ -30,7 +33,8 @@
     The secrets folder that holds openmu.env. Defaults to the environment variable OPENMU_SECRETS_DIR.
 
 .PARAMETER Restore
-    A backup folder written by an earlier run. Re-inserts its rows instead of deleting.
+    A backup folder written by an earlier run, under <SecretsDir>\backups\ and owner-only. Re-inserts its rows instead
+    of deleting.
 
 .PARAMETER Force
     Runs even while the OpenMU server runs.
@@ -295,15 +299,94 @@ function Assert-ServerStopped {
         return
     }
 
-    $running = @(Get-Process -Name $StartupProcessName -ErrorAction SilentlyContinue)
-    $dotnet = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'dotnet.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -and $_.CommandLine -match [regex]::Escape($StartupProcessName) })
-    if ($running.Count -gt 0 -or $dotnet.Count -gt 0) {
-        $ids = (@($running | ForEach-Object { $_.Id }) + @($dotnet | ForEach-Object { $_.ProcessId })) -join ', '
-        throw "The OpenMU server runs (process id $ids). Stop it first: it loads this configuration at start. -Force skips this check."
+    # Fails closed: when the process query fails or a dotnet command line is not readable, the server may run.
+    try {
+        $processes = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = '$StartupProcessName.exe' OR Name = 'dotnet.exe'" -ErrorAction Stop)
+    }
+    catch {
+        throw "The process query (Win32_Process) failed, so it is unknown whether the OpenMU server runs: $($_.Exception.Message) -Force skips this check."
+    }
+
+    $ids = @()
+    foreach ($process in $processes) {
+        if ("$($process.Name)" -ieq "$StartupProcessName.exe") {
+            $ids += $process.ProcessId
+            continue
+        }
+
+        if ([string]::IsNullOrEmpty("$($process.CommandLine)")) {
+            throw "The command line of dotnet process $($process.ProcessId) is not readable, so it is unknown whether it is the OpenMU server; run elevated. -Force skips this check."
+        }
+
+        if ("$($process.CommandLine)" -match [regex]::Escape($StartupProcessName)) {
+            $ids += $process.ProcessId
+        }
+    }
+
+    if ($ids.Count -gt 0) {
+        throw "The OpenMU server runs (process id $($ids -join ', ')). Stop it first: it loads this configuration at start. -Force skips this check."
     }
 
     Write-Line 'OK' 'no OpenMU server process runs'
+}
+
+function Assert-OwnerOnlyAcl {
+    # Refuses a path whose ACL allows access to anyone but the current user, Administrators and SYSTEM, that inherits
+    # its permissions from the parent folder, or whose owner is neither the current user nor Administrators.
+    param([Parameter(Mandatory)] [string] $Path)
+
+    $allowed = @(
+        [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
+        'S-1-5-32-544',
+        'S-1-5-18')
+    $acl = Get-Acl -LiteralPath $Path
+    $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+    if ($null -eq $owner -or @($allowed[0], 'S-1-5-32-544') -notcontains $owner.Value) {
+        throw "The owner of $Path is $(if ($owner) { $owner.Value } else { 'unknown' }), not the current user or Administrators. Refusing to restore from it."
+    }
+
+    if (-not $acl.AreAccessRulesProtected) {
+        throw "The ACL of $Path inherits from its parent; a backup written by this script is owner-only. Refusing to restore from it."
+    }
+
+    foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+            $allowed -notcontains $rule.IdentityReference.Value) {
+            throw "The ACL of $Path grants access to $($rule.IdentityReference.Value), not only to the current user, Administrators and SYSTEM. Refusing to restore from it."
+        }
+    }
+}
+
+function Assert-RestoreFolder {
+    # Accepts only a folder under <SecretsDir>\backups\ (no reparse point on the way) with owner-only ACLs.
+    param([Parameter(Mandatory)] [string] $Folder)
+
+    if (-not (Test-Path -LiteralPath $Folder -PathType Container)) {
+        throw "The backup folder $Folder does not exist."
+    }
+
+    $backupsRoot = [System.IO.Path]::GetFullPath((Join-Path $script:SecretsPath 'backups')).TrimEnd('\') + '\'
+    $full = [System.IO.Path]::GetFullPath($Folder).TrimEnd('\') + '\'
+    if (-not $full.StartsWith($backupsRoot, [System.StringComparison]::OrdinalIgnoreCase) -or $full.Length -le $backupsRoot.Length) {
+        throw "The backup folder $Folder is not under $backupsRoot. Refusing to restore from it."
+    }
+
+    $item = Get-Item -LiteralPath $full -Force
+    while ($null -ne $item -and $item.FullName.TrimEnd('\').Length -ge $backupsRoot.TrimEnd('\').Length) {
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "$($item.FullName) is a link (reparse point). Refusing to restore from it."
+        }
+
+        $item = $item.Parent
+    }
+
+    Assert-OwnerOnlyAcl -Path $full
+    foreach ($table in $Tables) {
+        $path = Join-Path $full "$($table.Name).jsonl"
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            Assert-OwnerOnlyAcl -Path $path
+        }
+    }
 }
 
 function Read-BackupFolder {
@@ -357,7 +440,8 @@ function Get-InsertSql($Info) {
 }
 
 function Invoke-Restore {
-    $folder = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Restore)
+    $folder = [System.IO.Path]::GetFullPath($PSCmdlet.GetUnresolvedProviderPathFromPSPath($Restore))
+    Assert-RestoreFolder -Folder $folder
     $rows = Read-BackupFolder -Folder $folder
     if ($rows.Count -eq 0) {
         Write-Line 'OK' "the backup folder $folder holds no rows"
@@ -366,7 +450,8 @@ function Invoke-Restore {
 
     $existsQuery = Get-ExistingIdsQuery $rows
     if ($DryRun) {
-        Write-Line 'WOULD' "check that no OpenMU server process runs ($StartupProcessName, or dotnet with it on the command line)$(if ($Force) { ' (skipped: -Force)' })"
+        Write-Line 'WOULD' "restore from $folder (checked: under the secrets folder's backups, owner-only ACL)"
+        Write-Line 'WOULD' "check that no OpenMU server process runs ($StartupProcessName, or dotnet with it on the command line) with the query Get-CimInstance Win32_Process -Filter ""Name = '$StartupProcessName.exe' OR Name = 'dotnet.exe'""; stop when the query fails$(if ($Force) { ' (skipped: -Force)' })"
         Write-Line 'WOULD' "connect with psql ($script:Psql) as $script:AdminUser to database $AppDatabase at ${script:PgHost}:${script:PgPort} with DB_ADMIN_PW"
         Write-Line 'WOULD' "run query: $($existsQuery -replace '\s+', ' ')"
         foreach ($info in $rows) {
@@ -409,7 +494,7 @@ function Invoke-Restore {
 function Invoke-Disable {
     $query = Get-SelectQuery
     if ($DryRun) {
-        Write-Line 'WOULD' "check that no OpenMU server process runs ($StartupProcessName, or dotnet with it on the command line)$(if ($Force) { ' (skipped: -Force)' })"
+        Write-Line 'WOULD' "check that no OpenMU server process runs ($StartupProcessName, or dotnet with it on the command line) with the query Get-CimInstance Win32_Process -Filter ""Name = '$StartupProcessName.exe' OR Name = 'dotnet.exe'""; stop when the query fails$(if ($Force) { ' (skipped: -Force)' })"
         Write-Line 'WOULD' "connect with psql ($script:Psql) as $script:AdminUser to database $AppDatabase at ${script:PgHost}:${script:PgPort} with DB_ADMIN_PW"
         Write-Line 'WOULD' "run query: $($query -replace '\s+', ' ')"
         Write-Line 'WOULD' "when rows are found: write them (all columns, JSON) to <SecretsDir>\backups\$ScriptName-<yyyyMMdd-HHmmss>\ConnectServerDefinition.jsonl, GameServerEndpoint.jsonl and GameClientDefinition.jsonl"
