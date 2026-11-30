@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "network-keys.schema.json",
+  "title": "Network key set",
+  "description": "Private game server connection keys of one client version (production: the open-source client 106.3). Serialized form of MUnique.OpenMU.Network.SimpleModulus.NetworkKeySet. The server decrypts clientToServer (modulus, decrypt, xor) after removing xor32 and encrypts serverToClient (modulus, encrypt, xor); the client encrypts clientToServer (modulus, encrypt, xor) and applies xor32, and decrypts serverToClient (modulus, decrypt, xor). Both directions must pass an encrypt/decrypt round trip; a reader rejects a set that does not.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "clientVersion", "clientToServer", "serverToClient", "xor32"],
+  "properties": {
+    "format": { "const": 1 },
+    "clientVersion": { "type": "string", "description": "Informational, e.g. \"106.3\"." },
+    "clientToServer": { "$ref": "#/$defs/keyMaterial" },
+    "serverToClient": { "$ref": "#/$defs/keyMaterial" },
+    "xor32": {
+      "type": "array",
+      "minItems": 32,
+      "maxItems": 32,
+      "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+    }
+  },
+  "$defs": {
+    "uint4": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+    },
+    "keyMaterial": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modulus", "encrypt", "decrypt", "xor"],
+      "properties": {
+        "modulus": { "$ref": "#/$defs/uint4" },
+        "encrypt": { "$ref": "#/$defs/uint4" },
+        "decrypt": { "$ref": "#/$defs/uint4" },
+        "xor": { "$ref": "#/$defs/uint4" }
+      }
+    }
+  }
+}
