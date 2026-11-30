@@ -24,7 +24,8 @@
 
     Undo: Disable-OriginalClientEndpoints.ps1 -Restore <backup folder> re-inserts the backed-up rows in one transaction
     and skips rows whose Id exists. -Restore accepts only a folder under <SecretsDir>\backups\ whose ACL, and the ACL of
-    its row files, grants access to no one but the current user, Administrators and SYSTEM.
+    its row files, grants access to no one but the current user, Administrators and SYSTEM, and whose owner is the
+    current user or Administrators.
 
     -DryRun connects to nothing and writes nothing; it prints the planned actions and queries as WOULD: lines.
 
@@ -330,8 +331,8 @@ function Assert-ServerStopped {
 }
 
 function Assert-OwnerOnlyAcl {
-    # Refuses a path whose ACL allows access to anyone but the current user, Administrators and SYSTEM, or that inherits
-    # its permissions from the parent folder.
+    # Refuses a path whose ACL allows access to anyone but the current user, Administrators and SYSTEM, that inherits
+    # its permissions from the parent folder, or whose owner is neither the current user nor Administrators.
     param([Parameter(Mandatory)] [string] $Path)
 
     $allowed = @(
@@ -339,6 +340,11 @@ function Assert-OwnerOnlyAcl {
         'S-1-5-32-544',
         'S-1-5-18')
     $acl = Get-Acl -LiteralPath $Path
+    $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+    if ($null -eq $owner -or @($allowed[0], 'S-1-5-32-544') -notcontains $owner.Value) {
+        throw "The owner of $Path is $(if ($owner) { $owner.Value } else { 'unknown' }), not the current user or Administrators. Refusing to restore from it."
+    }
+
     if (-not $acl.AreAccessRulesProtected) {
         throw "The ACL of $Path inherits from its parent; a backup written by this script is owner-only. Refusing to restore from it."
     }

@@ -554,13 +554,13 @@ function Invoke-Main {
         }
 
         $oldHash = $hashRows[0]
-        $undoRole = if ($oldHash) { "ALTER ROLE $role WITH PASSWORD '$oldHash';" } else { "ALTER ROLE $role WITH PASSWORD NULL;" }
+        $undoRole = if ($oldHash) { "ALTER ROLE $role WITH PASSWORD '$($oldHash.Replace("'", "''"))';" } else { "ALTER ROLE $role WITH PASSWORD NULL;" }
         $prefix = Get-NoLogPrefix "`r`n"
         $backupPath = Join-Path (Get-BackupDir) 'undo-roles.sql'
         $content = if (Test-Path -LiteralPath $backupPath -PathType Leaf) { "$undoRole`r`n" } else { "$prefix$undoRole`r`n" }
         Add-BackupContent -FileName 'undo-roles.sql' -Content $content
 
-        $sql = "$(Get-NoLogPrefix "`n")SET password_encryption = 'scram-sha-256';`nALTER ROLE $role WITH PASSWORD '$password';`n"
+        $sql = "$(Get-NoLogPrefix "`n")SET password_encryption = 'scram-sha-256';`nALTER ROLE $role WITH PASSWORD '$($password.Replace("'", "''"))';`n"
         [void](Invoke-AdminSql $sql "ALTER ROLE $role")
         if ($role -eq $script:AdminUser) {
             $script:AdminPassword = $password

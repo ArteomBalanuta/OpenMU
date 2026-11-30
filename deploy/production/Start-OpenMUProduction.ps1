@@ -20,10 +20,13 @@
       ASPNETCORE_URLS (= OPENMU_ADMIN_URL), ASPNETCORE_ENVIRONMENT (= -Environment).
     It removes OPENMU_MCP_ENABLED and OPENMU_ACTOR_PORT, so neither the MCP endpoint nor the test
     actor control endpoint is enabled by a leftover variable.
-    It also removes every inherited variable that could add or change a Kestrel binding, so that only
-    ASPNETCORE_URLS decides where the server listens: Kestrel__* (also with the prefix ASPNETCORE_ or
-    DOTNET_), ASPNETCORE_HTTP_PORTS, ASPNETCORE_HTTPS_PORTS, DOTNET_HTTP_PORTS, DOTNET_HTTPS_PORTS and
-    DOTNET_URLS.
+    It also removes every inherited variable that could add or change a Kestrel binding: Kestrel__*
+    (also with the prefix ASPNETCORE_ or DOTNET_), URLS, HTTP_PORTS, HTTPS_PORTS, ASPNETCORE_HTTP_PORTS,
+    ASPNETCORE_HTTPS_PORTS, DOTNET_HTTP_PORTS, DOTNET_HTTPS_PORTS and DOTNET_URLS. On top of that it
+    passes --urls=<OPENMU_ADMIN_URL> as the last argument: the command line is the last configuration
+    source of WebApplication.CreateBuilder, so it wins over every environment variable and appsettings
+    file. An OpenMU argument that sets urls, http_ports, https_ports or a Kestrel key through the command
+    line (--urls, /urls, --Kestrel:..., ...) is refused.
 
     The admin panel and the website API listen only on OPENMU_ADMIN_URL. A host other than
     127.0.0.1, localhost or [::1] is refused unless -AllowRemoteAdmin is given.
@@ -164,7 +167,10 @@ $credentialKeys = @(
 )
 $removedVariables = @('OPENMU_MCP_ENABLED', 'OPENMU_ACTOR_PORT')
 # Variables that bind Kestrel next to ASPNETCORE_URLS; removed from the child environment.
-$bindingVariables = @('ASPNETCORE_HTTP_PORTS', 'ASPNETCORE_HTTPS_PORTS', 'DOTNET_HTTP_PORTS', 'DOTNET_HTTPS_PORTS', 'DOTNET_URLS')
+# Unprefixed variables are a configuration source of WebApplication.CreateBuilder as well (the keys urls,
+# http_ports and https_ports).
+$bindingVariables = @('URLS', 'HTTP_PORTS', 'HTTPS_PORTS', 'ASPNETCORE_HTTP_PORTS', 'ASPNETCORE_HTTPS_PORTS',
+    'DOTNET_HTTP_PORTS', 'DOTNET_HTTPS_PORTS', 'DOTNET_URLS')
 $bindingVariablePatterns = @('Kestrel__*', 'ASPNETCORE_Kestrel__*', 'DOTNET_Kestrel__*')
 
 # Returns the names of the inherited variables of the process environment that bind Kestrel apart from
@@ -237,8 +243,17 @@ try {
             $argument += [string] $OpenMUArguments[$i]
         }
 
+        # The command line configuration provider reads --key, --key=value and /key; such an argument could
+        # bind Kestrel next to OPENMU_ADMIN_URL.
+        if ($argument -match '^(?:--|/)(?i:urls|http_ports|https_ports|kestrel)(?:[:=_]|$)') {
+            throw "The OpenMU argument '$argument' would change the Kestrel bindings; set OPENMU_ADMIN_URL instead."
+        }
+
         $openMUArgumentList.Add($argument)
     }
+
+    # Last on the command line, so that it is the last configuration source and wins.
+    $openMUArgumentList.Add("--urls=$adminUrl")
 
     $dotnetArguments = @('run', '--no-build', '--no-launch-profile', '--project', $project, '--') + $openMUArgumentList.ToArray()
     $commandLine = 'dotnet ' + (($dotnetArguments | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }) -join ' ')
