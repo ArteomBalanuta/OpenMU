@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using MUnique.OpenMU.GameLogic.GuildWar;
 using MUnique.OpenMU.GameLogic.NPC;
 using MUnique.OpenMU.GameLogic.PlugIns;
+using MUnique.OpenMU.GameLogic.Views.World;
 using MUnique.OpenMU.Pathfinding;
 using MUnique.OpenMU.PlugIns;
 
@@ -26,6 +27,13 @@ public class DragonRoarSkillPlugIn : IAreaSkillPlugIn
     /// Gets the range around the target, in which additional targets are searched.
     /// </summary>
     protected virtual short Range => 3;
+
+    /// <summary>
+    /// Gets a value indicating whether every hit target is shown with a targeted skill animation.
+    /// The client spawns Dragon Roar's lava eruption (the flying magma rocks) under each target only from that
+    /// animation; the area skill animation alone shows just the cast.
+    /// </summary>
+    protected virtual bool ShowsAnimationPerTarget => true;
 
     /// <inheritdoc />
     public async ValueTask AfterTargetGotAttackedAsync(IAttacker attacker, IAttackable target, SkillEntry skillEntry, Point targetAreaCenter, HitInfo? hitInfo)
@@ -65,6 +73,8 @@ public class DragonRoarSkillPlugIn : IAreaSkillPlugIn
             return false;
         }
 
+        await this.ShowHitAnimationAsync(attacker, target, skillEntry, hitInfo).ConfigureAwait(false);
+
         var extraTargets = target.CurrentMap?.GetAttackablesInRange(target.Position, this.Range).Where(FilterTarget).Take(7);
 
         if (extraTargets is null)
@@ -81,6 +91,7 @@ public class DragonRoarSkillPlugIn : IAreaSkillPlugIn
                 // first three 100% chance, others 50% chance
                 var extraHitInfo = await extraTarget.AttackByAsync(attacker, skillEntry, false, 1, false).ConfigureAwait(false);
                 await extraTarget.TryApplyElementalEffectsAsync(attacker, skillEntry, extraHitInfo).ConfigureAwait(false);
+                await this.ShowHitAnimationAsync(attacker, extraTarget, skillEntry, extraHitInfo).ConfigureAwait(false);
 
                 for (int hit = 2; hit <= skill.NumberOfHitsPerAttack; hit++)
                 {
@@ -90,5 +101,16 @@ public class DragonRoarSkillPlugIn : IAreaSkillPlugIn
 
             i++;
         }
+    }
+
+    private async ValueTask ShowHitAnimationAsync(IAttacker attacker, IAttackable target, SkillEntry skillEntry, HitInfo? hitInfo)
+    {
+        if (!this.ShowsAnimationPerTarget || attacker is not Player player || skillEntry.Skill is not { } skill)
+        {
+            return;
+        }
+
+        var hit = hitInfo is { } info && info.HealthDamage + info.ShieldDamage > 0;
+        await player.ForEachWorldObserverAsync<IShowSkillAnimationPlugIn>(p => p.ShowSkillAnimationAsync(player, target, skill, hit), true).ConfigureAwait(false);
     }
 }

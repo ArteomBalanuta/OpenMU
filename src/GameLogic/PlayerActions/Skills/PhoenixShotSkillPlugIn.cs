@@ -20,4 +20,8 @@ public class PhoenixShotSkillPlugIn : DragonRoarSkillPlugIn
 
     /// <inheritdoc />
     protected override short Range => 2;
+
+    /// <inheritdoc />
+    /// <remarks>The client has no targeted animation for Phoenix Shot.</remarks>
+    protected override bool ShowsAnimationPerTarget => false;
 }
